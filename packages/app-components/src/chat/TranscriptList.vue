@@ -188,8 +188,10 @@ function refresh(source: TranscriptRefreshSource, defer = false): void {
     if (!deferredFrame) {
       deferredFrame = requestAnimationFrame(() => {
         deferredFrame = 0;
+        const previous = view.value;
         refresh('scroll');
-        writeSpacers();
+        const spacersChanged = writeSpacers();
+        if (spacersChanged && view.value === previous && host?.controller.value?.state.mode.kind === 'anchored') host?.sync();
       });
     }
     return;
@@ -226,8 +228,12 @@ function spacersStale(): boolean {
   return false;
 }
 
-function writeSpacers(): void {
-  for (const [key, height] of spacerHeights()) setHeight(spacers.get(key), height);
+function writeSpacers(): boolean {
+  let changed = false;
+  for (const [key, height] of spacerHeights()) {
+    if (setHeight(spacers.get(key), height)) changed = true;
+  }
+  return changed;
 }
 
 function registerSpacer(key: string, value: unknown): void {

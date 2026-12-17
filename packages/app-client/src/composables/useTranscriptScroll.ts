@@ -4,6 +4,7 @@ import {
   createDomScrollAdapter,
   createScrollController,
   LayoutModel,
+  readScrollIntent,
   type AnchorPath,
   type AuxKind,
   type NavigateOptions,
@@ -19,6 +20,8 @@ export const TRANSCRIPT_DOCK_FADE_PX = 48;
 export const TRANSCRIPT_FOLLOW_THRESHOLD_PX = 80;
 const SCROLLING_CLASS_MS = 900;
 const SNAPSHOT_LIMIT = 50;
+const JUMP_GUARD_QUIET_MS = 250;
+const JUMP_GUARD_MIN_PX = 2000;
 
 export interface TranscriptScrollOptions {
   sessionId: () => string | undefined;
@@ -91,6 +94,10 @@ export function useTranscriptScroll(options: TranscriptScrollOptions): Transcrip
   let syncQueued = false;
   let scrollingTimer: ReturnType<typeof setTimeout> | null = null;
   let publishFrame = 0;
+  let lastTop = 0;
+  let lastAnchor: ScrollSnapshot | null = null;
+  let lastScrollInputAt = 0;
+  let pointerHeld = false;
   const published = { following: true, showJump: false, activeRowKey: null as string | null, dockHeight: 0, scrollbarWidth: 0 };
 
   function publish(): void {
@@ -140,12 +147,23 @@ export function useTranscriptScroll(options: TranscriptScrollOptions): Transcrip
     list?.applyLayout();
   }
 
+  function rememberPosition(): void {
+    const el = scroller.value;
+    const current = controller.value;
+    if (!el || !current) return;
+    lastTop = el.scrollTop;
+    lastAnchor = current.state.mode.kind === 'anchored' ? current.snapshot() : null;
+  }
+
   function onChange(state: Readonly<ScrollState>): void {
     published.following = state.following;
     published.showJump = state.showJump;
     published.activeRowKey = state.activeRowKey;
     schedulePublish();
-    if (!quiet) list?.refresh('scroll', inLayout);
+    if (!quiet) {
+      rememberPosition();
+      list?.refresh('scroll', inLayout);
+    }
   }
 
   function connect(el: HTMLElement | null): void {
@@ -222,7 +240,12 @@ export function useTranscriptScroll(options: TranscriptScrollOptions): Transcrip
   provide(PinScrollKey, (el: HTMLElement, ms?: number) => controller.value?.hold(el, ms));
 
   function onInput(event: Event): void {
+    const el = scroller.value;
+    if (el && readScrollIntent(event, el)) lastScrollInputAt = performance.now();
+    if (event.type === 'pointerdown') pointerHeld = true;
+    else if (event.type === 'pointerup' || event.type === 'pointercancel') pointerHeld = false;
     controller.value?.onInput(event);
+    rememberPosition();
   }
 
   function bindScroller(el: HTMLElement | null): void {
@@ -248,6 +271,12 @@ export function useTranscriptScroll(options: TranscriptScrollOptions): Transcrip
     controller.value?.observeAux('dock', el);
   }
 
+  function isUncommandedJump(current: ScrollController, el: HTMLElement): boolean {
+    if (current.state.mode.kind !== 'anchored' || lastAnchor === null || pointerHeld) return false;
+    if (performance.now() - lastScrollInputAt < JUMP_GUARD_QUIET_MS) return false;
+    return Math.abs(el.scrollTop - lastTop) > Math.max(JUMP_GUARD_MIN_PX, el.clientHeight * 2);
+  }
+
   function onScroll(): void {
     scrolling.value = true;
     if (scrollingTimer) clearTimeout(scrollingTimer);
@@ -257,12 +286,24 @@ export function useTranscriptScroll(options: TranscriptScrollOptions): Transcrip
     }, SCROLLING_CLASS_MS);
     const current = controller.value;
     if (!current) return;
+    if (scroller.value && isUncommandedJump(current, scroller.value)) {
+      const snapshot = lastAnchor!;
+      quiet = true;
+      try {
+        current.restore(snapshot);
+      } finally {
+        quiet = false;
+      }
+      rememberPosition();
+      return;
+    }
     quiet = true;
     try {
       current.onScroll();
     } finally {
       quiet = false;
     }
+    rememberPosition();
     list?.refresh('scroll');
   }
 
@@ -303,14 +344,27 @@ export function useTranscriptScroll(options: TranscriptScrollOptions): Transcrip
     current.restore(next ? snapshots.get(next) ?? null : null, { defer: true });
   });
 
+  function onDocumentKeyDown(): void {
+    lastScrollInputAt = performance.now();
+  }
+
+  function onDocumentPointerDown(): void {
+    pointerHeld = true;
+    lastScrollInputAt = performance.now();
+  }
+
   onMounted(() => {
     document.addEventListener('pointerup', onInput, true);
     document.addEventListener('pointercancel', onInput, true);
+    document.addEventListener('pointerdown', onDocumentPointerDown, true);
+    document.addEventListener('keydown', onDocumentKeyDown, true);
   });
 
   onUnmounted(() => {
     document.removeEventListener('pointerup', onInput, true);
     document.removeEventListener('pointercancel', onInput, true);
+    document.removeEventListener('pointerdown', onDocumentPointerDown, true);
+    document.removeEventListener('keydown', onDocumentKeyDown, true);
     if (scrollingTimer) clearTimeout(scrollingTimer);
     if (publishFrame) cancelAnimationFrame(publishFrame);
     bindScroller(null);
